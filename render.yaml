@@ -1,8 +1,0 @@
-services:
-  - type: web
-    name: space-sus-online
-    runtime: node
-    plan: free
-    buildCommand: npm install
-    startCommand: npm start
-    healthCheckPath: /health
