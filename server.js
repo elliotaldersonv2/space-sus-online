@@ -1,0 +1,23 @@
+const express=require("express"),http=require("http"),WS=require("ws"),crypto=require("crypto");
+const app=express();app.use(express.static("public"));app.get("/health",(_,r)=>r.json({ok:true}));
+const server=http.createServer(app),wss=new WS.Server({server}),rooms=new Map();
+const colors=["#ff6b72","#61b9ff","#ffd166","#b28aff","#58d6ae","#ff9e62","#f18bc8","#b9d86b","#91a9c7","#f4f5fa"];
+const stations=[["wires",350,430],["scan",115,78],["reactor",105,250],["engine",145,430],["signal",680,430],["course",700,245],["filter",680,80]];
+const send=(w,o)=>w.readyState===1&&w.send(JSON.stringify(o)),code=()=>Math.random().toString(36).slice(2,6).toUpperCase();
+function log(r,t){r.log.push(t);r.log=r.log.slice(-18)}
+function state(r){return{type:"state",room:r.code,host:r.host,phase:r.phase,players:[...r.p.values()].map(({id,name,x,y,color,alive})=>({id,name,x,y,color,alive})),tasks:r.tasks,sabotage:r.sabotage,log:r.log}}
+function update(r){let s=state(r);for(const p of r.p.values())send(p.ws,s)}
+function finish(r,t){r.phase="ended";log(r,t);update(r)}
+function start(r){if(r.p.size<2)return;r.phase="playing";let a=[...r.p.values()],ids=stations.map(v=>v[0]);a.forEach((p,i)=>{p.alive=true;p.x=380+i%4*12;p.y=105+Math.floor(i/4)*18;p.color=colors[i%10];p.jobs=[]});r.impostor=a[Math.floor(Math.random()*a.length)].id;for(const p of a){if(p.id!==r.impostor)p.jobs=ids.slice().sort(()=>Math.random()-.5).slice(0,3);send(p.ws,{type:"role",role:p.id===r.impostor?"IMPOSTOR":"CREWMATE",jobs:p.jobs})}r.tasks=a.filter(p=>p.id!==r.impostor).map(p=>({id:p.id,done:0,total:3}));r.sabotage=false;r.votes={};log(r,"Mission started. Complete your jobs and stay alert.");update(r)}
+wss.on("connection",w=>{w.on("message",raw=>{let m;try{m=JSON.parse(raw)}catch{return}
+if(m.type==="create"){let c;do{c=code()}while(rooms.has(c));let id=crypto.randomUUID(),r={code:c,host:id,phase:"lobby",p:new Map(),tasks:[],log:[],votes:{},sabotage:false};rooms.set(c,r);r.p.set(id,{id,ws:w,name:String(m.name||"Player").slice(0,16),x:380,y:105,color:colors[0],alive:true,jobs:[]});w.room=c;w.pid=id;send(w,{type:"joined",id,room:c});log(r,"Room created. Waiting for crew.");update(r);return}
+if(m.type==="join"){let r=rooms.get(String(m.room||"").toUpperCase());if(!r||r.phase!=="lobby"||r.p.size>=10)return send(w,{type:"error",message:"Room unavailable, full, or already started."});let id=crypto.randomUUID();r.p.set(id,{id,ws:w,name:String(m.name||"Player").slice(0,16),x:380,y:105,color:colors[r.p.size%10],alive:true,jobs:[]});w.room=r.code;w.pid=id;send(w,{type:"joined",id,room:r.code});log(r,"A player joined.");update(r);return}
+const r=rooms.get(w.room),p=r?.p.get(w.pid);if(!r||!p)return;
+if(m.type==="start"&&p.id===r.host&&r.phase==="lobby")start(r);
+if(m.type==="move"&&r.phase==="playing"&&p.alive){let x=Number(m.x),y=Number(m.y);if(Number.isFinite(x)&&Number.isFinite(y)){p.x=Math.max(15,Math.min(885,x));p.y=Math.max(15,Math.min(585,y))}let pos=[...r.p.values()].map(q=>({id:q.id,x:q.x,y:q.y,alive:q.alive}));for(const q of r.p.values())send(q.ws,{type:"positions",players:pos})}
+if(m.type==="task"&&r.phase==="playing"&&p.alive&&p.id!==r.impostor){let st=stations.find(v=>v[0]===m.station);if(st&&p.jobs.includes(st[0])&&Math.hypot(p.x-st[1],p.y-st[2])<58){p.jobs=p.jobs.filter(j=>j!==st[0]);let t=r.tasks.find(q=>q.id===p.id);if(t)t.done++;log(r,p.name+" completed a job.");if(r.tasks.length&&r.tasks.every(q=>q.done===3))finish(r,"Crewmates win by completing all jobs!");else update(r)}else send(p.ws,{type:"error",message:"Move closer to your assigned station first."})}
+if(m.type==="sabotage"&&r.phase==="playing"&&p.id===r.impostor){r.sabotage=!r.sabotage;log(r,r.sabotage?"Oxygen systems sabotaged.":"Oxygen systems restored.");update(r)}
+if(m.type==="report"&&r.phase==="playing"&&p.alive){r.phase="meeting";r.votes={};log(r,p.name+" called an emergency meeting.");update(r)}
+if(m.type==="vote"&&r.phase==="meeting"&&p.alive){r.votes[p.id]=m.target||"skip";let n=[...r.p.values()].filter(q=>q.alive).length;if(Object.keys(r.votes).length>=n){let tally={};Object.values(r.votes).forEach(v=>tally[v]=(tally[v]||0)+1);let a=Object.entries(tally).sort((x,y)=>y[1]-x[1]);if(a[0]?.[0]!=="skip"&&a[0]?.[1]>(a[1]?.[1]||0)){let out=r.p.get(a[0][0]);if(out){out.alive=false;log(r,out.name+" was voted out.");if(out.id===r.impostor){finish(r,"Crewmates win — impostor identified!");return}}}else log(r,"Vote tied or skipped.");r.phase="playing";update(r)}else update(r)}
+});w.on("close",()=>{let r=rooms.get(w.room);if(!r)return;let p=r.p.get(w.pid);if(p){log(r,p.name+" disconnected.");r.p.delete(w.pid)}if(!r.p.size)rooms.delete(r.code);else{if(r.host===w.pid)r.host=r.p.keys().next().value;update(r)}})});
+server.listen(process.env.PORT||3000);
